@@ -62,6 +62,16 @@ The most common issue behind this is either bad USB cable or use of wrong USB po
 Make sure that "Wireless Android Auto" is enabled in your phone's Andriod Auto settings. This option is only available and required on some older phones.
 
 ### Getting logs
+#### From the SD card
+Logs are saved every 10 seconds to a separate `AALogs` partition on the SD card, so they survive unplugging the device. After an issue, just unplug the device, put the SD card in a computer and open the `AALogs` drive:
+- `current.log` - the most recent boot
+- `boot-1.log` ... `boot-4.log` - the boots before that, newest first
+
+Note that the next boot moves `current.log` to `boot-1.log`.
+
+To reduce wear on the SD card once you no longer need the logs, set `AAWG_PERSIST_LOGS=0` in `aawgd.conf`.
+
+#### Over SSH
 Once you've already tried multiple times and it still does not work, you can ssh into the device and try to get some logs.
 
 - Set a static password by setting the `AAWG_WIFI_PASSWORD` config, and enable SSH by setting the `AAWG_ENABLE_SSH` config. See [the instructions to update the configurations](#Configurations).

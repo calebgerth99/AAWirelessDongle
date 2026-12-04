@@ -20,8 +20,14 @@ case "$1" in
 		start-stop-daemon -S -b -q -m -p "$PIDFILE" -x "/usr/bin/$DAEMON"
 		RETVAL=$?
 		[ $RETVAL = 0 ] && echo "OK" || echo "FAIL"
+
+		# Notify aawgd immediately when the phone leaves the Wi-Fi network
+		hostapd_cli -i wlan0 -p /var/run/hostapd -a /usr/bin/aawg-wifi-event -B > /dev/null 2>&1 \
+			&& echo "Watching Wi-Fi disconnects" \
+			|| echo "Could not start Wi-Fi disconnect watcher"
 		;;
 	stop)
+		killall -q hostapd_cli
 		printf "Stopping $DAEMON: "
 		start-stop-daemon -K -q -p "$PIDFILE"
 		RETVAL=$?

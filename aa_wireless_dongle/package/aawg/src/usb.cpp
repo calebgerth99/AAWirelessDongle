@@ -1,6 +1,9 @@
 #include <dirent.h>
 #include <string.h>
 #include <future>
+#include <thread>
+#include <cstdlib>
+#include <unistd.h>
 
 #include "common.h"
 #include "uevent.h"
@@ -80,6 +83,36 @@ void UsbManager::disableGadget() {
     Logger::instance()->info("USB Manager: Disabled all USB gadgets\n");
 }
 
+// The default gadget uses an MTP function served by umtprd through FunctionFS. Its endpoint files only
+// exist once umtprd has written its USB descriptors. Binding the gadget before that leaves it invisible
+// to the headunit (seen after a dropped connection: no USB enumeration, then a timeout).
+constexpr const char* defaultFunctionReadyPath = "/dev/ffs-mtp/ep1";
+
+bool UsbManager::waitForDefaultFunctionReady(std::chrono::milliseconds timeout) {
+    const auto start = std::chrono::steady_clock::now();
+    while (access(defaultFunctionReadyPath, F_OK) != 0) {
+        auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
+        if (waited >= timeout) {
+            Logger::instance()->info("USB Manager: MTP function still not ready after %lld ms, enabling anyway\n", (long long)waited.count());
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+
+    auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
+    if (waited.count() > 0) {
+        Logger::instance()->info("USB Manager: Waited %lld ms for MTP function to be ready\n", (long long)waited.count());
+    }
+    return true;
+}
+
+void UsbManager::restartDefaultFunction() {
+    // Restart umtprd so the MTP function is in a clean, ready state before the gadget is enabled again
+    Logger::instance()->info("USB Manager: Restarting MTP function (umtprd)\n");
+    int ret = system("/etc/init.d/S92usb_gadget restart > /dev/null 2>&1");
+    Logger::instance()->info("USB Manager: MTP function restarted (exit code %d)\n", ret);
+}
+
 bool UsbManager::enableDefaultAndWaitForAccessory(std::chrono::milliseconds timeout) {
     std::shared_ptr<std::promise<void>> accessoryPromise = std::make_shared<std::promise<void>>();
     std::weak_ptr<std::promise<void>> accessoryPromiseWeak = accessoryPromise;
@@ -108,6 +141,7 @@ bool UsbManager::enableDefaultAndWaitForAccessory(std::chrono::milliseconds time
         return true;
     });
 
+    waitForDefaultFunctionReady(std::chrono::seconds(3));
     enableGadget(defaultGadgetName);
 
     Logger::instance()->info("USB Manager: Enabled default gadget\n");

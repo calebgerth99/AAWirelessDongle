@@ -3,6 +3,8 @@
 #include <sstream>
 #include <fstream>
 #include <syslog.h>
+#include <ctime>
+#include <cstdio>
 
 #include "common.h"
 #include "proto/WifiInfoResponse.pb.h"
@@ -105,9 +107,16 @@ Logger::~Logger() {
 }
 
 void Logger::info(const char *format, ...) {
+    char message[1024];
     va_list args;
     va_start(args, format);
-    vsyslog(LOG_INFO, format, args);
+    vsnprintf(message, sizeof(message), format, args);
     va_end(args);
+
+    // Prefix with time since boot in milliseconds (comparable with the kernel log timestamps),
+    // since syslog timestamps only have 1 second resolution.
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    syslog(LOG_INFO, "[%5ld.%03ld] %s", (long)ts.tv_sec, ts.tv_nsec / 1000000, message);
 }
 #pragma endregion Logger

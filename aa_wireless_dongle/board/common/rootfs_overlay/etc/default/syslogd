@@ -1,0 +1,3 @@
+# Keep up to ~4MB of logs in RAM (2MB file + 1 rotated) so a whole session fits
+# and can be persisted to the AALogs partition by S95persist_logs.
+SYSLOGD_ARGS="-s 2048 -b 1"

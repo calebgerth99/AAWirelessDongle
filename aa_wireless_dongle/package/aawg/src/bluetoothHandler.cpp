@@ -201,11 +201,30 @@ void BluetoothHandler::connectDevice() {
         DBus::MethodProxy disconnect = *(bluezDevice->create_method<void()>(INTERFACE_BLUEZ_DEVICE, "Disconnect"));
 
         std::shared_ptr<DBus::PropertyProxy<bool>> deviceConnected = bluezDevice->create_property<bool>(INTERFACE_BLUEZ_DEVICE, "Connected");
+        std::shared_ptr<DBus::PropertyProxy<bool>> devicePaired = bluezDevice->create_property<bool>(INTERFACE_BLUEZ_DEVICE, "Paired");
+
+        // Read the property's value; the proxy pointer itself is always set
+        auto readBool = [&device_path](std::shared_ptr<DBus::PropertyProxy<bool>> prop, const char* name) -> bool {
+            try {
+                return prop->value();
+            } catch (...) {
+                Logger::instance()->info("Could not read %s for %s\n", name, device_path.c_str());
+                return false;
+            }
+        };
+
+        // A phone that is still being paired shows up here before pairing finishes.
+        // Leave it alone, or we break the pairing.
+        if (!readBool(devicePaired, "Paired")) {
+            Logger::instance()->info("Bluetooth device is not paired (yet), skipping\n");
+            continue;
+        }
 
         try {
-            if (deviceConnected) {
-                Logger::instance()->info("Bluetooth device already connected, disconnecting\n");
-                disconnect();
+            if (readBool(deviceConnected, "Connected")) {
+                // Already connected (e.g. it connected to us, or a session is running).
+                // Don't disconnect it: that drops an Android Auto setup that is in progress.
+                Logger::instance()->info("Bluetooth device already connected, connecting profile without disconnecting\n");
             }
             connectProfile(isDongleMode ? "" : HSP_AG_UUID);
             Logger::instance()->info("Bluetooth connected to the device\n");
@@ -214,7 +233,7 @@ void BluetoothHandler::connectDevice() {
             }
         } catch (DBus::Error& e) {
             if (!isDongleMode) {
-                Logger::instance()->info("Failed to connect device at path: %s\n", device_path.c_str());
+                Logger::instance()->info("Failed to connect device at path: %s (%s)\n", device_path.c_str(), e.what());
             }
         }
     }
@@ -231,7 +250,8 @@ void BluetoothHandler::retryConnectLoop() {
     while (!should_exit) {
         connectDevice();
 
-        if (connectWithRetryFuture.wait_for(std::chrono::seconds(20)) == std::future_status::ready) {
+        // Retry often so a phone that comes back (e.g. Bluetooth turned on again) is picked up quickly
+        if (connectWithRetryFuture.wait_for(std::chrono::seconds(5)) == std::future_status::ready) {
             should_exit = true;
             connectWithRetryPromise = nullptr;
         }

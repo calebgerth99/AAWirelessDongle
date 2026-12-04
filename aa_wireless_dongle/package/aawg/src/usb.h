@@ -9,8 +9,11 @@ public:
     bool enableDefaultAndWaitForAccessory(std::chrono::milliseconds timeout = std::chrono::milliseconds(0));
     void switchToAccessoryGadget();
     void disableGadget();
+    void restartDefaultFunction();
 
 private:
+    bool waitForDefaultFunctionReady(std::chrono::milliseconds timeout);
+
     UsbManager();
     UsbManager(UsbManager const&);
     UsbManager& operator=(UsbManager const&);
