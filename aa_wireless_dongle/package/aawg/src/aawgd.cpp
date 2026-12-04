@@ -11,6 +11,7 @@ int main(void) {
     Logger::instance()->info("AA Wireless Dongle\n");
 
     // Global init
+    AAWProxy::installWifiDisconnectHandler();
     std::optional<std::thread> ueventThread =  UeventMonitor::instance().start();
     UsbManager::instance().init();
     BluetoothHandler::instance().init();
@@ -20,8 +21,10 @@ int main(void) {
         BluetoothHandler::instance().powerOn();
     }
 
+    int connectionAttempt = 0;
     while (true) {
-        Logger::instance()->info("Connection Strategy: %d\n", connectionStrategy);
+        connectionAttempt++;
+        Logger::instance()->info("Connection attempt #%d, connection strategy: %d\n", connectionAttempt, connectionStrategy);
 
         // Per connection setup and processing
         if (connectionStrategy == ConnectionStrategy::USB_FIRST) {
@@ -43,6 +46,7 @@ int main(void) {
         std::optional<std::thread> btConnectionThread = BluetoothHandler::instance().connectWithRetry();
 
         proxyThread->join();
+        Logger::instance()->info("Connection attempt #%d ended, cleaning up before retrying\n", connectionAttempt);
 
         if (btConnectionThread) {
             BluetoothHandler::instance().stopConnectWithRetry();
@@ -50,10 +54,13 @@ int main(void) {
         }
 
         UsbManager::instance().disableGadget();
+        UsbManager::instance().restartDefaultFunction();
 
         if (connectionStrategy != ConnectionStrategy::DONGLE_MODE) {
             // sleep for a couple of seconds before retrying
-            sleep(2);
+            // The MTP function restart above already keeps USB disconnected for about a second
+            Logger::instance()->info("Waiting 1s before retrying\n");
+            sleep(1);
         }
     }
 

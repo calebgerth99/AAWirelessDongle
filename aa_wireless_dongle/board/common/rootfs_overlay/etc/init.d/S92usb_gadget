@@ -64,7 +64,13 @@ start() {
 	mount -t functionfs mtp "$FUNCTIONFS_PATH"
 	start-stop-daemon -S -b -q -m -p "$PIDFILE" -x "/usr/sbin/$DAEMON"
 	RETVAL=$?
-	sleep 1
+	# Wait for umtprd to write its USB descriptors (the endpoint files appear once it has),
+	# instead of always sleeping a full second. Gives up after 1 second like before.
+	i=0
+	while [ ! -e "$FUNCTIONFS_PATH/ep1" ] && [ $i -lt 20 ]; do
+		sleep 0.05
+		i=$((i + 1))
+	done
 	[ $RETVAL = 0 ] && echo "OK" || echo "FAIL"
 }
 

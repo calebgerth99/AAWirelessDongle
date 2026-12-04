@@ -10,6 +10,8 @@
 #include <optional>
 #include <atomic>
 #include <string>
+#include <chrono>
+#include <cstdint>
 
 #include "common.h"
 #include "usb.h"
@@ -18,6 +20,33 @@
 
 void empty_signal_handler(int signal) {
     // Empty. We don't want to do anything but interrupt the thread.
+}
+
+// TCP socket of the session currently forwarding, or -1. Used by the SIGUSR2 handler.
+static std::atomic<int> s_active_tcp_fd{-1};
+static std::atomic<bool> s_wifi_disconnected{false};
+
+static void wifi_disconnect_signal_handler(int signal) {
+    // Sent by /usr/bin/aawg-wifi-event when hostapd reports the phone left the Wi-Fi network.
+    // The TCP connection is dead then, so end the session now instead of waiting for the read timeout.
+    // Only async-signal-safe calls here.
+    int fd = s_active_tcp_fd.load();
+    if (fd >= 0) {
+        s_wifi_disconnected = true;
+        shutdown(fd, SHUT_RDWR);
+    }
+}
+
+/*static*/ void AAWProxy::installWifiDisconnectHandler() {
+    struct sigaction sa;
+    sa.sa_handler = wifi_disconnect_signal_handler;
+    sigemptyset(&sa.sa_mask);
+    // SA_RESTART: the signal also arrives when no session is active (e.g. Android briefly reconnecting
+    // to the Wi-Fi during setup); blocking calls like accept() must carry on rather than fail with EINTR.
+    sa.sa_flags = SA_RESTART;
+    if (sigaction(SIGUSR2, &sa, NULL)) {
+        Logger::instance()->info("Adding Wi-Fi disconnect signal handler failed: %s\n", strerror(errno));
+    }
 }
 
 ssize_t AAWProxy::readFully(int fd, unsigned char *buffer, size_t nbyte) {
@@ -65,7 +94,62 @@ ssize_t AAWProxy::readMessage(int fd, unsigned char *buffer, size_t buffer_len) 
     return header_length + message_length;
 }
 
+static const char* controlMessageName(uint16_t type) {
+    switch (type) {
+        case 0x0001: return "VERSION_REQUEST";
+        case 0x0002: return "VERSION_RESPONSE";
+        case 0x0003: return "SSL_HANDSHAKE";
+        case 0x0004: return "AUTH_COMPLETE";
+        case 0x0005: return "SERVICE_DISCOVERY_REQUEST";
+        case 0x0006: return "SERVICE_DISCOVERY_RESPONSE";
+        case 0x0007: return "CHANNEL_OPEN_REQUEST";
+        case 0x0008: return "CHANNEL_OPEN_RESPONSE";
+        case 0x000b: return "PING_REQUEST";
+        case 0x000c: return "PING_RESPONSE";
+        case 0x000f: return "BYEBYE_REQUEST";
+        case 0x0010: return "BYEBYE_RESPONSE";
+        default: return "";
+    }
+}
+
+void AAWProxy::logMessage(const std::string& from, const unsigned char *buffer, ssize_t len, int index) {
+    if (len < 4) {
+        Logger::instance()->info("%s msg #%d: %zd bytes\n", from.c_str(), index, len);
+        return;
+    }
+
+    // Android Auto frame header: channel, flags, 2 byte length, (4 byte total length on first of multiple frames)
+    constexpr unsigned char FRAME_TYPE_FIRST = 1 << 0;
+    constexpr unsigned char FRAME_TYPE_LAST = 1 << 1;
+    constexpr unsigned char FRAME_ENCRYPTED = 1 << 3;
+
+    unsigned char channel = buffer[0];
+    unsigned char flags = buffer[1];
+    size_t header_length = ((flags & (FRAME_TYPE_FIRST | FRAME_TYPE_LAST)) == FRAME_TYPE_FIRST) ? 8 : 4;
+
+    if (!(flags & FRAME_ENCRYPTED) && (flags & FRAME_TYPE_FIRST) && (size_t)len >= header_length + 2) {
+        uint16_t type = (buffer[header_length] << 8) | buffer[header_length + 1];
+        Logger::instance()->info("%s msg #%d: %zd bytes, channel %u, flags 0x%02x, type 0x%04x %s\n",
+            from.c_str(), index, len, channel, flags, type, channel == 0 ? controlMessageName(type) : "");
+    } else {
+        Logger::instance()->info("%s msg #%d: %zd bytes, channel %u, flags 0x%02x%s\n",
+            from.c_str(), index, len, channel, flags, (flags & FRAME_ENCRYPTED) ? " (encrypted)" : "");
+    }
+}
+
 void AAWProxy::forward(ProxyDirection direction, std::atomic<bool>& should_exit) {
+    using Clock = std::chrono::steady_clock;
+    constexpr int LOG_FIRST_MESSAGES = 25;
+    constexpr auto STALL_THRESHOLD = std::chrono::milliseconds(1000);
+    constexpr auto STATS_INTERVAL = std::chrono::seconds(60);
+
+    int message_count = 0;
+    unsigned long long total_bytes = 0;
+    size_t bytes_since_stats = 0;
+    const auto start_time = Clock::now();
+    auto last_read_time = start_time;
+    auto last_stats_time = start_time;
+
     size_t buffer_len = 16384;
     unsigned char buffer[buffer_len];
 
@@ -110,10 +194,36 @@ void AAWProxy::forward(ProxyDirection direction, std::atomic<bool>& should_exit)
             break;
         }
         else if (len == 0) {
+            if (s_wifi_disconnected) {
+                Logger::instance()->info("Phone left the Wi-Fi network, ending the session\n");
+            }
             break;
         }
         else if (should_exit) {
             break;
+        }
+
+        // Diagnostics: log the start of the session, gaps in the data (stutters) and periodic throughput
+        auto now = Clock::now();
+        auto gap = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_read_time);
+        if (message_count > 0 && gap >= STALL_THRESHOLD) {
+            Logger::instance()->info("%s -> %s: no data for %lld ms\n", read_name.c_str(), write_name.c_str(), (long long)gap.count());
+        }
+        last_read_time = now;
+
+        message_count++;
+        total_bytes += len;
+        bytes_since_stats += len;
+
+        if (message_count <= LOG_FIRST_MESSAGES) {
+            logMessage(read_name, buffer, len, message_count);
+        }
+
+        if (now - last_stats_time >= STATS_INTERVAL) {
+            auto interval = std::chrono::duration_cast<std::chrono::seconds>(now - last_stats_time);
+            Logger::instance()->info("%s -> %s: %zu KB in last %lld s\n", read_name.c_str(), write_name.c_str(), bytes_since_stats / 1024, (long long)interval.count());
+            bytes_since_stats = 0;
+            last_stats_time = now;
         }
 
         // Write
@@ -135,6 +245,10 @@ void AAWProxy::forward(ProxyDirection direction, std::atomic<bool>& should_exit)
             break;
         }
     }
+
+    auto duration = std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - start_time);
+    Logger::instance()->info("%s -> %s ended after %lld s, %d reads, %llu KB\n",
+        read_name.c_str(), write_name.c_str(), (long long)duration.count(), message_count, total_bytes / 1024);
 
     stopForwarding(should_exit);
 }
@@ -169,7 +283,11 @@ void AAWProxy::handleClient(int server_sock) {
     BluetoothHandler::instance().stopConnectWithRetry();
 
     if (Config::instance()->getConnectionStrategy() != ConnectionStrategy::USB_FIRST) {
-        if (!UsbManager::instance().enableDefaultAndWaitForAccessory(std::chrono::seconds(30))) {
+        // A responsive headunit asks for accessory mode within about a second, so don't wait too long
+        // before giving up and retrying the whole connection.
+        if (!UsbManager::instance().enableDefaultAndWaitForAccessory(std::chrono::seconds(15))) {
+            close(m_tcp_fd);
+            m_tcp_fd = -1;
             return;
         }
     }
@@ -177,6 +295,8 @@ void AAWProxy::handleClient(int server_sock) {
     Logger::instance()->info("Opening usb accessory\n");
     if ((m_usb_fd = open("/dev/usb_accessory", O_RDWR)) < 0) {
         Logger::instance()->info("error opening /dev/usb_accessory: %s\n", strerror(errno));
+        close(m_tcp_fd);
+        m_tcp_fd = -1;
         return;
     }
 
@@ -201,6 +321,8 @@ void AAWProxy::handleClient(int server_sock) {
     }
 
     Logger::instance()->info("Forwarding data between TCP and USB\n");
+    s_wifi_disconnected = false;
+    s_active_tcp_fd = m_tcp_fd;
     std::atomic<bool> should_exit = false;
     m_usb_tcp_thread = std::thread(&AAWProxy::forward, this, ProxyDirection::USB_to_TCP, std::ref(should_exit));
     m_tcp_usb_thread = std::thread(&AAWProxy::forward, this, ProxyDirection::TCP_to_USB, std::ref(should_exit));
@@ -210,6 +332,9 @@ void AAWProxy::handleClient(int server_sock) {
 
     m_tcp_usb_thread->join();
     m_tcp_usb_thread = std::nullopt;
+
+    // Stop the Wi-Fi disconnect handler from touching the socket before it is closed
+    s_active_tcp_fd = -1;
 
     signal(SIGUSR1, SIG_DFL);
 

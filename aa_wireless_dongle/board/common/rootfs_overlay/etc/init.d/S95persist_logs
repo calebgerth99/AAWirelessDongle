@@ -1,0 +1,67 @@
+#!/bin/sh
+#
+# Persist logs to the "AALogs" FAT partition so they survive power loss.
+# Readable by plugging the SD card into a computer.
+#
+#   current.log  - this boot (refreshed every few seconds)
+#   boot-1.log   - previous boot, boot-2.log the one before that, etc.
+#
+
+LOGDIR="/logs"
+KEEP=5
+INTERVAL=10
+
+snapshot() {
+	{
+		cat /var/log/messages.0 /var/log/messages
+		echo
+		echo "===== hostapd (/var/log/hostapd) ====="
+		cat /var/log/hostapd
+	} > "$LOGDIR/current.tmp" 2>/dev/null
+	mv -f "$LOGDIR/current.tmp" "$LOGDIR/current.log"
+	sync
+}
+
+case "$1" in
+	start)
+		if [ -z "$AAWG_CONF_SOURCED" ]; then
+			source /etc/aawgd.conf
+		fi
+
+		# Ignore stray carriage returns/spaces in case the config was saved with Windows line endings
+		if [ "$(echo "$AAWG_PERSIST_LOGS" | tr -d '\r ')" != "1" ]; then
+			echo "AAWG_PERSIST_LOGS is not set to 1, logs will not be saved to the SD card"
+			exit 0
+		fi
+
+		if ! mountpoint -q "$LOGDIR"; then
+			echo "Log partition not mounted, logs will not be persisted"
+			exit 0
+		fi
+
+		echo "Persisting logs to $LOGDIR every ${INTERVAL}s"
+
+		# Rotate logs from previous boots
+		rm -f "$LOGDIR/current.tmp"
+		i=$KEEP
+		while [ $i -gt 1 ]; do
+			prev=$((i - 1))
+			[ -f "$LOGDIR/boot-$prev.log" ] && mv -f "$LOGDIR/boot-$prev.log" "$LOGDIR/boot-$i.log"
+			i=$prev
+		done
+		[ -f "$LOGDIR/current.log" ] && mv -f "$LOGDIR/current.log" "$LOGDIR/boot-1.log"
+		sync
+
+		(
+			while true; do
+				snapshot
+				sleep $INTERVAL
+			done
+		) </dev/null >/dev/null 2>&1 &
+		;;
+	*)
+		echo "Usage: $0 {start}"
+		exit 1
+esac
+
+exit 0

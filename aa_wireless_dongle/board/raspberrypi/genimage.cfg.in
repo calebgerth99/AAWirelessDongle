@@ -19,6 +19,16 @@ image persist.ext4 {
 	size = 32M
 }
 
+image logs.vfat {
+	vfat {
+		label = "AALogs"
+		files = {
+			"README.txt",
+		}
+	}
+	size = 32M
+}
+
 
 image sdcard.img {
 	hdimage {
@@ -38,5 +48,10 @@ image sdcard.img {
 	partition persist {
 		partition-type = 0x83
 		image = "persist.ext4"
+	}
+
+	partition logs {
+		partition-type = 0xC
+		image = "logs.vfat"
 	}
 }

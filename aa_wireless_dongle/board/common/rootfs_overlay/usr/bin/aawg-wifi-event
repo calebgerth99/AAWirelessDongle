@@ -1,0 +1,17 @@
+#!/bin/sh
+#
+# Action script for "hostapd_cli -a", started by /etc/init.d/S93aawgd.
+# Called as: aawg-wifi-event <interface> <event> [args...]
+#
+# When the phone leaves the Wi-Fi network, tell aawgd (SIGUSR2) so it ends the dead
+# Android Auto session immediately instead of waiting for the TCP read timeout.
+#
+
+case "$2" in
+	AP-STA-DISCONNECTED)
+		PID="$(cat /var/run/aawgd.pid 2>/dev/null)"
+		[ -n "$PID" ] && kill -USR2 "$PID" 2>/dev/null
+		;;
+esac
+
+exit 0
