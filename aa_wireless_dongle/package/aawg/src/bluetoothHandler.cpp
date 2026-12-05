@@ -1,4 +1,6 @@
 #include <stdio.h>
+#include <chrono>
+#include <thread>
 
 #include "common.h"
 #include "bluetoothHandler.h"
@@ -221,6 +223,16 @@ void BluetoothHandler::connectDevice() {
         }
 
         try {
+            if (m_reconnectRequested.exchange(false) && readBool(deviceConnected, "Connected")) {
+                // The last Android Auto launch failed. The phone only starts a new one on a fresh connection.
+                Logger::instance()->info("Disconnecting bluetooth so the phone retries Android Auto\n");
+                try {
+                    disconnect();
+                } catch (DBus::Error& e) {
+                    Logger::instance()->info("Disconnect failed: %s\n", e.what());
+                }
+                std::this_thread::sleep_for(std::chrono::seconds(2));
+            }
             if (readBool(deviceConnected, "Connected")) {
                 // Already connected (e.g. it connected to us, or a session is running).
                 // Don't disconnect it: that drops an Android Auto setup that is in progress.
@@ -295,8 +307,13 @@ std::optional<std::thread> BluetoothHandler::connectWithRetry() {
         return std::nullopt;
     }
 
+    m_reconnectRequested = false;
     connectWithRetryPromise = std::make_shared<std::promise<void>>();
     return std::thread(&BluetoothHandler::retryConnectLoop, this);
+}
+
+void BluetoothHandler::requestReconnect() {
+    m_reconnectRequested = true;
 }
 
 void BluetoothHandler::stopConnectWithRetry() {

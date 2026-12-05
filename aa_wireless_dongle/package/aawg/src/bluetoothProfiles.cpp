@@ -2,6 +2,11 @@
 #include <thread>
 #include <unistd.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <errno.h>
+#include <string.h>
+#include <chrono>
+#include <sys/socket.h>
 #include <arpa/inet.h>
 
 #include "common.h"
@@ -29,7 +34,8 @@ class AAWirelessLauncher {
 public:
     AAWirelessLauncher(int fd): m_fd(fd) {};
 
-    void launch() {
+    // Returns false if the phone stopped answering or hung up before the launch finished.
+    bool launch() {
         // Make fd blocking
         int fd_flags = fcntl(m_fd, F_GETFL);
         fcntl(m_fd, F_SETFL, fd_flags & ~O_NONBLOCK);
@@ -43,11 +49,12 @@ public:
 
         SendMessage(MessageId::WifiStartRequest, &wifiStartRequest);
 
-        MessageId messageId = ReadMessage();
+        // The phone answers within a fraction of a second
+        MessageId messageId = ReadMessage(std::chrono::steady_clock::now() + std::chrono::seconds(10));
 
         if (messageId != MessageId::WifiInfoRequest) {
-            Logger::instance()->info("Expected WifiInfoRequest, got %s (%d). Abort.\n", MessageName(messageId), messageId);
-            return;
+            Logger::instance()->info("Expected WifiInfoRequest, got %s (%d). Abort.\n", MessageName(messageId).c_str(), messageId);
+            return false;
         }
 
         Logger::instance()->info("Sending WifiInfoResponse (ssid: %s, bssid: %s)\n", wifiInfo.ssid.c_str(), wifiInfo.bssid.c_str());
@@ -60,8 +67,21 @@ public:
 
         SendMessage(MessageId::WifiInfoResponse, &wifiInfoResponse);
 
-        ReadMessage();
-        ReadMessage();
+        // Then a WifiStartResponse and, once the phone has joined our Wi-Fi, a WifiConnectStatus.
+        // Joining can take a while (about 15 s when the phone first has to leave a home network), but
+        // Android Auto gives up on its own after roughly half a minute. If it gives up without telling us,
+        // waiting forever would leave the phone stuck, so stop waiting after a while.
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(40);
+        for (int i = 0; i < 2; i++) {
+            messageId = ReadMessage(deadline);
+            if (messageId == MessageId::Invalid) {
+                return false;
+            }
+            if (messageId == MessageId::WifiConnectStatus) {
+                break;
+            }
+        }
+        return true;
     }
 
 private:
@@ -122,9 +142,38 @@ private:
         delete[] buffer;
     }
 
-    MessageId ReadMessage() {
+    // Wait until data arrives or the deadline passes. False on timeout or error.
+    bool WaitReadable(std::chrono::steady_clock::time_point deadline) {
+        while (true) {
+            auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+            if (remaining <= 0) {
+                Logger::instance()->info("Timed out waiting for the phone over Bluetooth\n");
+                return false;
+            }
+
+            struct pollfd pfd = { m_fd, POLLIN, 0 };
+            int ret = poll(&pfd, 1, (int)remaining);
+            if (ret < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                Logger::instance()->info("Error waiting for the phone over Bluetooth: %s\n", strerror(errno));
+                return false;
+            }
+            if (ret > 0) {
+                // Readable, or hung up / error: read() reports which
+                return true;
+            }
+        }
+    }
+
+    MessageId ReadMessage(std::chrono::steady_clock::time_point deadline) {
         uint16_t networkShort = 0;
         ssize_t readBytes;
+
+        if (!WaitReadable(deadline)) {
+            return MessageId::Invalid;
+        }
 
         readBytes = read(m_fd, &networkShort, 2);
         if (readBytes != 2) {
@@ -165,8 +214,16 @@ void AAWirelessProfile::NewConnection(DBus::Path path, std::shared_ptr<DBus::Fil
     Logger::instance()->info("AA Wireless NewConnection\n");
     Logger::instance()->info("Path: %s, fd: %d\n", path.c_str(), fd->descriptor());
 
-    AAWirelessLauncher(fd->descriptor()).launch();
-    Logger::instance()->info("Bluetooth launch sequence completed\n");
+    if (AAWirelessLauncher(fd->descriptor()).launch()) {
+        Logger::instance()->info("Bluetooth launch sequence completed\n");
+        return;
+    }
+
+    // The phone gave up on this attempt. It won't try again while Bluetooth stays connected,
+    // so reconnect Bluetooth to make Android Auto start over.
+    Logger::instance()->info("Bluetooth launch sequence failed\n");
+    shutdown(fd->descriptor(), SHUT_RDWR);
+    BluetoothHandler::instance().requestReconnect();
 }
 
 void AAWirelessProfile::RequestDisconnection(DBus::Path path) {

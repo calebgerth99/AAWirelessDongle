@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <optional>
 #include <thread>
 
@@ -21,6 +22,9 @@ public:
     std::optional<std::thread> connectWithRetry();
     void stopConnectWithRetry();
 
+    // Drop and re-establish the Bluetooth connection on the next retry, so the phone restarts Android Auto
+    void requestReconnect();
+
 private:
     BluetoothHandler() {};
     BluetoothHandler(BluetoothHandler const&);
@@ -40,6 +44,7 @@ private:
     void retryConnectLoop();
 
     std::shared_ptr<std::promise<void>> connectWithRetryPromise;
+    std::atomic<bool> m_reconnectRequested{false};
 
     std::shared_ptr<DBus::Dispatcher> m_dispatcher;
     std::shared_ptr<DBus::Connection> m_connection;
