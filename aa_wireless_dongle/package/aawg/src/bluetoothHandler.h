@@ -25,6 +25,9 @@ public:
     // Drop and re-establish the Bluetooth connection on the next retry, so the phone restarts Android Auto
     void requestReconnect();
 
+    // While the phone is being told about the Wi-Fi, don't touch the Bluetooth connection
+    void setLaunchInProgress(bool inProgress) { m_launchInProgress = inProgress; }
+
 private:
     BluetoothHandler() {};
     BluetoothHandler(BluetoothHandler const&);
@@ -45,6 +48,7 @@ private:
 
     std::shared_ptr<std::promise<void>> connectWithRetryPromise;
     std::atomic<bool> m_reconnectRequested{false};
+    std::atomic<bool> m_launchInProgress{false};
 
     std::shared_ptr<DBus::Dispatcher> m_dispatcher;
     std::shared_ptr<DBus::Connection> m_connection;

@@ -260,7 +260,9 @@ void BluetoothHandler::retryConnectLoop() {
     std::future<void> connectWithRetryFuture = connectWithRetryPromise->get_future();
 
     while (!should_exit) {
-        connectDevice();
+        if (!m_launchInProgress) {
+            connectDevice();
+        }
 
         // Retry often so a phone that comes back (e.g. Bluetooth turned on again) is picked up quickly
         if (connectWithRetryFuture.wait_for(std::chrono::seconds(5)) == std::future_status::ready) {

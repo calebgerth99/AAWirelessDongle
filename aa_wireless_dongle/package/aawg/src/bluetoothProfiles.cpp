@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <string.h>
 #include <chrono>
+#include <vector>
 #include <sys/socket.h>
 #include <arpa/inet.h>
 
@@ -36,9 +37,9 @@ public:
 
     // Returns false if the phone stopped answering or hung up before the launch finished.
     bool launch() {
-        // Make fd blocking
+        // Non-blocking, so every read and write below is bounded by a deadline
         int fd_flags = fcntl(m_fd, F_GETFL);
-        fcntl(m_fd, F_SETFL, fd_flags & ~O_NONBLOCK);
+        fcntl(m_fd, F_SETFL, fd_flags | O_NONBLOCK);
 
         WifiInfo wifiInfo = Config::instance()->getWifiInfo();
 
@@ -50,7 +51,7 @@ public:
         SendMessage(MessageId::WifiStartRequest, &wifiStartRequest);
 
         // The phone answers within a fraction of a second
-        MessageId messageId = ReadMessage(std::chrono::steady_clock::now() + std::chrono::seconds(10));
+        MessageId messageId = ReadMessage(std::chrono::steady_clock::now() + std::chrono::seconds(10), "waiting for WifiInfoRequest");
 
         if (messageId != MessageId::WifiInfoRequest) {
             Logger::instance()->info("Expected WifiInfoRequest, got %s (%d). Abort.\n", MessageName(messageId).c_str(), messageId);
@@ -72,8 +73,9 @@ public:
         // Android Auto gives up on its own after roughly half a minute. If it gives up without telling us,
         // waiting forever would leave the phone stuck, so stop waiting after a while.
         auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(40);
+        Logger::instance()->info("Waiting up to 40 s for the phone to join Wi-Fi\n");
         for (int i = 0; i < 2; i++) {
-            messageId = ReadMessage(deadline);
+            messageId = ReadMessage(deadline, "waiting for the phone to join Wi-Fi");
             if (messageId == MessageId::Invalid) {
                 return false;
             }
@@ -131,72 +133,68 @@ private:
 
         message->SerializeToArray(buffer + 4, messageSize);
 
-        ssize_t wrote = write(m_fd, buffer, length);
-        if (wrote < 0) {
+        bool ok = Transfer(true, buffer, length, std::chrono::steady_clock::now() + std::chrono::seconds(5), "sending");
+        if (!ok) {
             Logger::instance()->info("Error sending %s, messageId: %d\n", MessageName(messageId).c_str(), messageId);
         }
         else {
-            Logger::instance()->info("Sent %s, messageId: %d, wrote %d bytes\n", MessageName(messageId).c_str(), messageId, wrote);
+            Logger::instance()->info("Sent %s, messageId: %d, wrote %d bytes\n", MessageName(messageId).c_str(), messageId, length);
         }
 
         delete[] buffer;
     }
 
-    // Wait until data arrives or the deadline passes. False on timeout or error.
-    bool WaitReadable(std::chrono::steady_clock::time_point deadline) {
-        while (true) {
+    // Read or write exactly nbyte bytes on the non-blocking socket, giving up at the deadline.
+    // Nothing here can block past the deadline.
+    bool Transfer(bool write_, unsigned char* buf, size_t nbyte, std::chrono::steady_clock::time_point deadline, const char* what) {
+        size_t done = 0;
+        while (done < nbyte) {
+            ssize_t n = write_ ? write(m_fd, buf + done, nbyte - done) : read(m_fd, buf + done, nbyte - done);
+            if (n > 0) {
+                done += n;
+                continue;
+            }
+            if (n == 0 && !write_) {
+                Logger::instance()->info("Phone closed the Bluetooth connection while %s\n", what);
+                return false;
+            }
+            if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                Logger::instance()->info("Bluetooth error while %s: %s\n", what, strerror(errno));
+                return false;
+            }
+
             auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
             if (remaining <= 0) {
-                Logger::instance()->info("Timed out waiting for the phone over Bluetooth\n");
+                Logger::instance()->info("Timed out over Bluetooth while %s\n", what);
                 return false;
             }
 
-            struct pollfd pfd = { m_fd, POLLIN, 0 };
-            int ret = poll(&pfd, 1, (int)remaining);
-            if (ret < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                Logger::instance()->info("Error waiting for the phone over Bluetooth: %s\n", strerror(errno));
+            struct pollfd pfd = { m_fd, (short)(write_ ? POLLOUT : POLLIN), 0 };
+            if (poll(&pfd, 1, (int)remaining) < 0 && errno != EINTR) {
+                Logger::instance()->info("Bluetooth poll error while %s: %s\n", what, strerror(errno));
                 return false;
             }
-            if (ret > 0) {
-                // Readable, or hung up / error: read() reports which
-                return true;
-            }
         }
+        return true;
     }
 
-    MessageId ReadMessage(std::chrono::steady_clock::time_point deadline) {
-        uint16_t networkShort = 0;
-        ssize_t readBytes;
-
-        if (!WaitReadable(deadline)) {
+    MessageId ReadMessage(std::chrono::steady_clock::time_point deadline, const char* what) {
+        unsigned char header[4];
+        if (!Transfer(false, header, sizeof(header), deadline, what)) {
             return MessageId::Invalid;
         }
 
-        readBytes = read(m_fd, &networkShort, 2);
-        if (readBytes != 2) {
-            // Could not read 2 bytes. Do something.
-            Logger::instance()->info("Error reading length, read bytes: %d, errno: %s\n", readBytes, strerror(errno));
-            return MessageId::Invalid;
-        }
-        uint16_t length = ntohs(networkShort);
-
-        readBytes = read(m_fd, &networkShort, 2);
-        if (readBytes != 2) {
-            // Could not read 2 bytes. Do something.
-            Logger::instance()->info("Error reading message id, read bytes: %d, errno: %s\n", readBytes, strerror(errno));
-            return MessageId::Invalid;
-        }
-        MessageId messageId = static_cast<MessageId>(ntohs(networkShort));
+        uint16_t length = (header[0] << 8) | header[1];
+        MessageId messageId = static_cast<MessageId>((header[2] << 8) | header[3]);
 
         Logger::instance()->info("Read %s. length: %d, messageId: %d\n", MessageName(messageId).c_str(), length, messageId);
-        
-        unsigned char* buffer = new unsigned char[length];
-        readBytes = read(m_fd, buffer, length);
 
-        delete[] buffer;
+        if (length > 0) {
+            std::vector<unsigned char> body(length);
+            if (!Transfer(false, body.data(), length, deadline, "reading a message body")) {
+                return MessageId::Invalid;
+            }
+        }
 
         return messageId;
     }
@@ -214,16 +212,24 @@ void AAWirelessProfile::NewConnection(DBus::Path path, std::shared_ptr<DBus::Fil
     Logger::instance()->info("AA Wireless NewConnection\n");
     Logger::instance()->info("Path: %s, fd: %d\n", path.c_str(), fd->descriptor());
 
-    if (AAWirelessLauncher(fd->descriptor()).launch()) {
-        Logger::instance()->info("Bluetooth launch sequence completed\n");
-        return;
-    }
+    // Run the launch on its own thread and return right away. This handler runs on the D-Bus
+    // dispatcher thread; blocking it here would also freeze the Bluetooth retry loop.
+    // The thread keeps `fd` (and so the socket) alive until it is done.
+    BluetoothHandler::instance().setLaunchInProgress(true);
+    std::thread([fd]() {
+        bool ok = AAWirelessLauncher(fd->descriptor()).launch();
+        BluetoothHandler::instance().setLaunchInProgress(false);
+        if (ok) {
+            Logger::instance()->info("Bluetooth launch sequence completed\n");
+            return;
+        }
 
-    // The phone gave up on this attempt. It won't try again while Bluetooth stays connected,
-    // so reconnect Bluetooth to make Android Auto start over.
-    Logger::instance()->info("Bluetooth launch sequence failed\n");
-    shutdown(fd->descriptor(), SHUT_RDWR);
-    BluetoothHandler::instance().requestReconnect();
+        // The phone gave up on this attempt. It won't try again while Bluetooth stays connected,
+        // so reconnect Bluetooth to make Android Auto start over.
+        Logger::instance()->info("Bluetooth launch sequence failed\n");
+        shutdown(fd->descriptor(), SHUT_RDWR);
+        BluetoothHandler::instance().requestReconnect();
+    }).detach();
 }
 
 void AAWirelessProfile::RequestDisconnection(DBus::Path path) {
